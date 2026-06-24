@@ -1,0 +1,112 @@
+const express = require('express');
+const http = require('http');
+const { Server } = require('socket.io');
+const cors = require('cors');
+const { v4: uuidv4 } = require('uuid');
+
+const app = express();
+const CLIENT_URL = process.env.CLIENT_URL || 'https://your-frontend.vercel.app'; // ستغيره إلى رابط Vercel بعد النشر
+
+app.use(cors({ origin: CLIENT_URL }));
+
+const server = http.createServer(app);
+const io = new Server(server, {
+  cors: {
+    origin: CLIENT_URL,
+    methods: ['GET', 'POST']
+  }
+});
+
+const rooms = new Map();
+
+io.on('connection', (socket) => {
+  console.log('Connected:', socket.id);
+
+  socket.on('create-room', ({ roomId, password, roomName, viewOnce, allowDownload, antiSpy }) => {
+    if (rooms.has(roomId)) {
+      socket.emit('error', 'Room ID already exists');
+      return;
+    }
+    rooms.set(roomId, {
+      password,
+      roomName,
+      creatorId: socket.id,
+      receiverId: null,
+      viewOnce: viewOnce || false,
+      allowDownload: allowDownload !== false,
+      antiSpy: antiSpy || false,
+      status: 'waiting'
+    });
+    socket.join(roomId);
+    socket.emit('room-created', { roomId, roomName });
+  });
+
+  socket.on('join-room', ({ roomId, password }) => {
+    const room = rooms.get(roomId);
+    if (!room) return socket.emit('error', 'Room not found');
+    if (room.password !== password) return socket.emit('error', 'Incorrect password');
+    if (room.receiverId) return socket.emit('error', 'Room already occupied');
+    room.receiverId = socket.id;
+    room.status = 'connected';
+    socket.join(roomId);
+    socket.emit('room-joined', {
+      roomId,
+      roomName: room.roomName,
+      viewOnce: room.viewOnce,
+      allowDownload: room.allowDownload,
+      antiSpy: room.antiSpy
+    });
+    io.to(room.creatorId).emit('receiver-joined', { roomId });
+  });
+
+  socket.on('signal', ({ roomId, data }) => {
+    const room = rooms.get(roomId);
+    if (!room) return;
+    const target = room.creatorId === socket.id ? room.receiverId : room.creatorId;
+    if (target) io.to(target).emit('signal', { roomId, data });
+  });
+
+  socket.on('file-meta', ({ roomId, fileName, fileSize, fileType }) => {
+    const room = rooms.get(roomId);
+    if (!room || !room.receiverId) return;
+    io.to(room.receiverId).emit('file-meta', { fileName, fileSize, fileType });
+  });
+
+  socket.on('file-viewed', ({ roomId }) => {
+    const room = rooms.get(roomId);
+    if (room) io.to(room.creatorId).emit('user-viewed-content', { roomId, time: new Date() });
+  });
+
+  socket.on('file-downloaded', ({ roomId }) => {
+    const room = rooms.get(roomId);
+    if (room) io.to(room.creatorId).emit('user-downloaded', { roomId, time: new Date() });
+  });
+
+  socket.on('screenshot-alert', ({ roomId }) => {
+    const room = rooms.get(roomId);
+    if (room) io.to(room.creatorId).emit('user-possibly-screenshot', { roomId, time: new Date() });
+  });
+
+  socket.on('camera-spy-alert', ({ roomId }) => {
+    const room = rooms.get(roomId);
+    if (room) io.to(room.creatorId).emit('camera-spy-detected', { roomId, time: new Date() });
+  });
+
+  socket.on('re-enable-view', ({ roomId }) => {
+    const room = rooms.get(roomId);
+    if (room && room.receiverId) io.to(room.receiverId).emit('view-re-enabled', { roomId });
+  });
+
+  socket.on('disconnect', () => {
+    for (const [roomId, room] of rooms.entries()) {
+      if (room.creatorId === socket.id || room.receiverId === socket.id) {
+        rooms.delete(roomId);
+        io.to(roomId).emit('room-closed', { roomId });
+        io.socketsLeave(roomId);
+      }
+    }
+  });
+});
+
+const PORT = process.env.PORT || 3000;
+server.listen(PORT, () => console.log(`Server running on port ${PORT}`));
